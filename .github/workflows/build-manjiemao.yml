@@ -51,6 +51,9 @@ jobs:
             echo "GENERATED_NEW_KEY=1" >> "$GITHUB_ENV"
           fi
 
+      - name: Format Kotlin
+        run: ./gradlew :src:zh:manjiemao:spotlessApply
+
       - name: Build release APK
         env:
           ALIAS: manjiemao
