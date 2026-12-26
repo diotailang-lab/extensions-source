@@ -21,7 +21,3 @@ keiyoushi {
         path("/mc-..*")
     }
 }
-
-dependencies {
-    implementation(libs.quickjs)
-}
