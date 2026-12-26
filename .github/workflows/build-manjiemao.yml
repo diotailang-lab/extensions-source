@@ -29,16 +29,17 @@ jobs:
 
       - name: Limit Gradle to Manjiemao module
         run: |
-          python3 - <<'EOF'
-          import pathlib
+          python3 - <<'PYEOF'
+          import pathlib, re
           p = pathlib.Path('settings.gradle.kts')
           s = p.read_text()
-          if 'loadAllIndividualExtensions()' in s and '"zh", "manjiemao"' not in s:
-              s = s.replace('loadAllIndividualExtensions()', '// loadAllIndividualExtensions()')
-              s = s.replace('// loadIndividualExtension("all", "mangadex")', 'loadIndividualExtension("zh", "manjiemao")')
-              p.write_text(s)
-          print(s[s.find('loadAll'):s.find('loadAll') + 200] if 'loadAll' in s else 'settings.gradle.kts: no loadAll line')
-          EOF
+          s = re.sub(r'^loadAllIndividualExtensions\(\)\s*$', '// loadAllIndividualExtensions()', s, flags=re.M)
+          s = re.sub(r'^//\s*loadIndividualExtension\("all", "mangadex"\)\s*$', 'loadIndividualExtension("zh", "manjiemao")', s, flags=re.M)
+          p.write_text(s)
+          for i, line in enumerate(s.splitlines(), 1):
+              if 36 <= i <= 41 or 56 <= i <= 66:
+                  print(f'{i}: {line}')
+          PYEOF
 
       - name: Prepare signing key
         run: |
