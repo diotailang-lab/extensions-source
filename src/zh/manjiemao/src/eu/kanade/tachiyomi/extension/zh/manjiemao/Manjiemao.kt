@@ -89,9 +89,10 @@ abstract class Manjiemao : KeiSource() {
             .ifEmpty { CHAPTER_PATH.find(chapter.url)?.groupValues?.get(2).orEmpty() }
         if (mangaId.isEmpty() || pagePath.isEmpty()) throw IllegalStateException("漫界猫：章节链接已变更")
 
-        val script = doc.select("script[src]").firstOrNull { it.attr("src").contains("reader-ui.") }
-            ?: throw IllegalStateException("漫界猫：未找到阅读器脚本")
-        val scriptUrl = script.absUrl("src").ifEmpty { "$baseUrl/js/${script.attr("src").substringAfterLast('/')}" }
+        // 站点新版 reader-ui.<hash>.js 把字节变换改成了 WebAssembly + 改名（Wu→B0/C0 等），宿主 QuickJS 没有 WebAssembly；
+        // 而服务端仍保留旧协议：config 请求不带 version 时，旧脚本的 Wu 仍能解开当前配置与图片（已实测）。
+        // 因此这里固定加载旧版脚本，并且 config 请求不携带 version 参数。
+        val scriptUrl = "$baseUrl/js/$LEGACY_SCRIPT_NAME"
         val scriptSource = client.get(scriptUrl, Fetch.DOCUMENT).use { it.body.string() }
         FlowRuntime.ensureLoaded(scriptUrl, scriptSource)
 
@@ -193,6 +194,7 @@ abstract class Manjiemao : KeiSource() {
         .replace("&amp;", "&")
 
     companion object {
+        private const val LEGACY_SCRIPT_NAME = "reader-ui.35ce2fc69c38.js"
         private val MANGA_PATH = Regex("""^/mc-[a-z0-9]+/?$""")
         private val CHAPTER_PATH = Regex("""^(/mc-[a-z0-9]+)/(\d+)\.html$""")
         private val CHAPTER_NUMBER = Regex("""^\s*第?(\d+(?:\.\d+)?)""")
