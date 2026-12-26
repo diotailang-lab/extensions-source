@@ -2,23 +2,45 @@ package eu.kanade.tachiyomi.extension.zh.manjiemao
 
 import android.util.Base64
 import app.cash.quickjs.QuickJs
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 
 /**
  * 运行漫界猫阅读器脚本（reader-ui.*.js）的 QuickJS 沙箱。
  *
  * 站点正文使用自研的字节码流变换（[Wu]），并做了商业级混淆，无法脱离其脚本运行；
  * 这里把官方脚本下载后在 QuickJS 里求值，只调用其 [Wu] 完成字节变换，RSA/AES 由 Kotlin 侧完成。
+ *
+ * QuickJS 的栈溢出检查以「创建运行时的线程」的栈地址为基准：若在别的线程（如 OkHttp 图片线程）
+ * 调用同一引擎，算出的栈差会巨大并误报 "stack overflow"。因此引擎的所有调用都提交到这个
+ * 单线程执行器，保证创建与使用始终在同一线程。
  */
 internal object FlowRuntime {
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "manjiemao-quickjs").apply { isDaemon = true }
+    }
     private var engine: QuickJs? = null
     private var loadedUrl: String? = null
-    private val cache = ConcurrentHashMap<String, String>()
+
+    private fun <T> onEngineThread(block: () -> T): T {
+        val future = executor.submit(Callable { block() })
+        try {
+            return future.get()
+        } catch (e: ExecutionException) {
+            val cause = e.cause
+            if (cause is IllegalStateException) throw cause
+            throw IllegalStateException("漫界猫：阅读器脚本执行失败（${cause?.message ?: e.message}）", cause ?: e)
+        } catch (e: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("漫界猫：阅读器脚本执行被中断", e)
+        }
+    }
 
     /** 生成阅读配置（mode = 1）与图片（mode = 3）字节变换所需的脚本与沙箱。 */
-    @Synchronized
-    fun ensureLoaded(scriptUrl: String, scriptSource: String) {
-        if (engine != null && loadedUrl == scriptUrl) return
+    fun ensureLoaded(scriptUrl: String, scriptSource: String) = onEngineThread {
+        if (engine != null && loadedUrl == scriptUrl) return@onEngineThread
         reset()
 
         val idx = scriptSource.indexOf(IIFE_OPEN)
@@ -45,25 +67,22 @@ internal object FlowRuntime {
     }
 
     /** Wu(1)：配置明文 -> JSON 文本。 */
-    @Synchronized
-    fun wuConfigToJson(intermediate: ByteArray): String {
+    fun wuConfigToJson(intermediate: ByteArray): String = onEngineThread {
         val qjs = engine ?: error("漫界猫：阅读器脚本尚未初始化")
         val b64 = Base64.encodeToString(intermediate, Base64.NO_WRAP)
         val out = qjs.evaluate("JSON.stringify(__mjm.Wu(1, __u8('$b64')))")
-        return out as? String ?: error("漫界猫：配置解析失败")
+        out as? String ?: error("漫界猫：配置解析失败")
     }
 
     /** Wu(3)：图片响应字节 -> AES-CBC 密文（长度对齐 16）。 */
-    @Synchronized
-    fun wuImage(data: ByteArray): ByteArray {
+    fun wuImage(data: ByteArray): ByteArray = onEngineThread {
         val qjs = engine ?: error("漫界猫：阅读器脚本尚未初始化")
         val b64 = Base64.encodeToString(data, Base64.NO_WRAP)
         val out = qjs.evaluate("__b64(__mjm.Wu(3, __u8('$b64')))")
         val text = out as? String ?: error("漫界猫：图片数据变换失败")
-        return Base64.decode(text, Base64.DEFAULT)
+        Base64.decode(text, Base64.DEFAULT)
     }
 
-    @Synchronized
     private fun reset() {
         runCatching { engine?.close() }
         engine = null
