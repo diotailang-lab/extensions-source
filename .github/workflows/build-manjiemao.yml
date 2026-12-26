@@ -1,1 +1,72 @@
-...\manjiemao\.github\workflows\build-manjiemao.yml
+name: Build Manjiemao
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/zh/manjiemao/**'
+      - '.github/workflows/build-manjiemao.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Limit Gradle to Manjiemao module
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          p = pathlib.Path('settings.gradle.kts')
+          s = p.read_text()
+          if 'loadAllIndividualExtensions()' in s and '"zh", "manjiemao"' not in s:
+              s = s.replace('loadAllIndividualExtensions()', '// loadAllIndividualExtensions()')
+              s = s.replace('// loadIndividualExtension("all", "mangadex")', 'loadIndividualExtension("zh", "manjiemao")')
+              p.write_text(s)
+          print(s[s.find('loadAll'):s.find('loadAll') + 200] if 'loadAll' in s else 'settings.gradle.kts: no loadAll line')
+          EOF
+
+      - name: Prepare signing key
+        run: |
+          if [ ! -f signingkey.jks ]; then
+            keytool -genkeypair -keystore signingkey.jks -storetype JKS \
+              -storepass android -keypass android -alias manjiemao \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Manjiemao,O=Self,C=CN"
+            echo "GENERATED_NEW_KEY=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release APK
+        env:
+          ALIAS: manjiemao
+          KEY_STORE_PASSWORD: android
+          KEY_PASSWORD: android
+        run: ./gradlew :src:zh:manjiemao:assembleRelease --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: manjiemao-apk
+          path: src/zh/manjiemao/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload new signing key (upload once to fork root as signingkey.jks)
+        if: env.GENERATED_NEW_KEY == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signingkey-new
+          path: signingkey.jks
