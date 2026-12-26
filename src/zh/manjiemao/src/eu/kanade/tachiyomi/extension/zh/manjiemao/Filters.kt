@@ -5,10 +5,10 @@ import eu.kanade.tachiyomi.source.model.FilterList
 
 internal class QueryFilter(
     displayName: String,
-    private val values: List<Pair<String, String>>,
-) : Filter.Select<String>(displayName, values.map { it.first }.toTypedArray()) {
+    private val entries: List<Pair<String, String>>,
+) : Filter.Select<String>(displayName, entries.map { it.first }.toTypedArray()) {
     val value: String
-        get() = values[state].second
+        get() = entries[state].second
 }
 
 internal fun buildFilters(): FilterList = FilterList(
