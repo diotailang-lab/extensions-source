@@ -38,6 +38,11 @@ internal class ImageDecryptInterceptor : Interceptor {
         }
         val iv = decode(payload.substring(0, dot))
         val wrappedKey = decode(payload.substring(dot + 1))
+        if (iv.size != AES_IV_SIZE || wrappedKey.size != RSA_BLOCK_SIZE) {
+            // 旧版页表（v1.6.1 及以前，fragment 为 #mjm=<会话token>.<页码>）无法在新版还原，
+            // 必须让 App 重新调用 getPageList 生成新页表。
+            throw IOException("漫界猫：该章节的页面缓存来自旧版本，请点阅读器右上角 ⋮ 菜单里的「刷新」（重新加载章节）；若没有该选项，把作品从书架移除后重新添加")
+        }
 
         val response = chain.proceed(request)
         if (!response.isSuccessful) return response
@@ -70,6 +75,8 @@ internal class ImageDecryptInterceptor : Interceptor {
 
     companion object {
         const val FRAGMENT_PREFIX = "mjm="
+        private const val AES_IV_SIZE = 16
+        private const val RSA_BLOCK_SIZE = 256
 
         fun encode(value: ByteArray): String =
             Base64.encodeToString(value, Base64.URL_SAFE or Base64.NO_WRAP)
