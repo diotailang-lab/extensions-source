@@ -2,6 +2,10 @@ package eu.kanade.tachiyomi.extension.zh.manjiemao
 
 import android.util.Base64
 import app.cash.quickjs.QuickJs
+import keiyoushi.utils.applicationContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
@@ -15,6 +19,9 @@ import java.util.concurrent.Executors
  * QuickJS 的栈溢出检查以「创建运行时的线程」的栈地址为基准：若在别的线程（如 OkHttp 图片线程）
  * 调用同一引擎，算出的栈差会巨大并误报 "stack overflow"。因此引擎的所有调用都提交到这个
  * 单线程执行器，保证创建与使用始终在同一线程。
+ *
+ * 脚本正文与地址会缓存到应用 cacheDir：进程被重建后，即使本次会话没先走过 getPageList，
+ * 首次解密时也能自动从磁盘（缺失时按固定地址下载）恢复沙箱，不依赖内存会话。
  */
 internal object FlowRuntime {
     private val executor = Executors.newSingleThreadExecutor { runnable ->
@@ -22,6 +29,11 @@ internal object FlowRuntime {
     }
     private var engine: QuickJs? = null
     private var loadedUrl: String? = null
+
+    private const val SCRIPT_URL_CACHE = "manjiemao_reader_script.url"
+    private const val SCRIPT_BODY_CACHE = "manjiemao_reader_script.js"
+    private const val LEGACY_SCRIPT_URL = "https://www.manjiemao.com/js/reader-ui.35ce2fc69c38.js"
+    private const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     private fun <T> onEngineThread(block: () -> T): T {
         val future = executor.submit(Callable { block() })
@@ -38,9 +50,46 @@ internal object FlowRuntime {
         }
     }
 
-    /** 生成阅读配置（mode = 1）与图片（mode = 3）字节变换所需的脚本与沙箱。 */
-    fun ensureLoaded(scriptUrl: String, scriptSource: String) = onEngineThread {
-        if (engine != null && loadedUrl == scriptUrl) return@onEngineThread
+    /** 由 getPageList 显式加载：缓存脚本并在引擎线程上初始化沙箱。 */
+    fun ensureLoaded(scriptUrl: String, scriptSource: String) {
+        saveScript(scriptUrl, scriptSource)
+        onEngineThread {
+            if (engine != null && loadedUrl == scriptUrl) return@onEngineThread
+            prepareSync(scriptUrl, scriptSource)
+        }
+    }
+
+    /** Wu(1)：配置明文 -> JSON 文本。 */
+    fun wuConfigToJson(intermediate: ByteArray): String = onEngineThread {
+        val qjs = ensureEngine()
+        val b64 = Base64.encodeToString(intermediate, Base64.NO_WRAP)
+        val out = qjs.evaluate("JSON.stringify(__mjm.Wu(1, __u8('$b64')))")
+        out as? String ?: error("漫界猫：配置解析失败")
+    }
+
+    /** Wu(3)：图片响应字节 -> AES-CBC 密文（长度对齐 16）。 */
+    fun wuImage(data: ByteArray): ByteArray = onEngineThread {
+        val qjs = ensureEngine()
+        val b64 = Base64.encodeToString(data, Base64.NO_WRAP)
+        val out = qjs.evaluate("__b64(__mjm.Wu(3, __u8('$b64')))")
+        val text = out as? String ?: error("漫界猫：图片数据变换失败")
+        Base64.decode(text, Base64.DEFAULT)
+    }
+
+    // 以下函数只在引擎线程内调用
+    private fun ensureEngine(): QuickJs {
+        engine?.let { return it }
+        val dir = applicationContext.cacheDir
+        val bodyFile = File(dir, SCRIPT_BODY_CACHE)
+        val urlFile = File(dir, SCRIPT_URL_CACHE)
+        val cachedUrl = if (urlFile.exists()) urlFile.readText().trim() else ""
+        val url = cachedUrl.ifEmpty { LEGACY_SCRIPT_URL }
+        val source = if (bodyFile.exists()) bodyFile.readText() else fetchScript(url)
+        prepareSync(url, source)
+        return engine ?: error("漫界猫：阅读器脚本尚未初始化")
+    }
+
+    private fun prepareSync(scriptUrl: String, scriptSource: String) {
         reset()
 
         val idx = scriptSource.indexOf(IIFE_OPEN)
@@ -64,23 +113,27 @@ internal object FlowRuntime {
         }
         engine = qjs
         loadedUrl = scriptUrl
+        saveScript(scriptUrl, scriptSource)
     }
 
-    /** Wu(1)：配置明文 -> JSON 文本。 */
-    fun wuConfigToJson(intermediate: ByteArray): String = onEngineThread {
-        val qjs = engine ?: error("漫界猫：阅读器脚本尚未初始化")
-        val b64 = Base64.encodeToString(intermediate, Base64.NO_WRAP)
-        val out = qjs.evaluate("JSON.stringify(__mjm.Wu(1, __u8('$b64')))")
-        out as? String ?: error("漫界猫：配置解析失败")
+    private fun saveScript(scriptUrl: String, scriptSource: String) {
+        runCatching {
+            val dir = applicationContext.cacheDir
+            File(dir, SCRIPT_BODY_CACHE).writeText(scriptSource)
+            File(dir, SCRIPT_URL_CACHE).writeText(scriptUrl)
+        }
     }
 
-    /** Wu(3)：图片响应字节 -> AES-CBC 密文（长度对齐 16）。 */
-    fun wuImage(data: ByteArray): ByteArray = onEngineThread {
-        val qjs = engine ?: error("漫界猫：阅读器脚本尚未初始化")
-        val b64 = Base64.encodeToString(data, Base64.NO_WRAP)
-        val out = qjs.evaluate("__b64(__mjm.Wu(3, __u8('$b64')))")
-        val text = out as? String ?: error("漫界猫：图片数据变换失败")
-        Base64.decode(text, Base64.DEFAULT)
+    private fun fetchScript(url: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://www.manjiemao.com/")
+            .build()
+        OkHttpClient().newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw IllegalStateException("漫界猫：阅读器脚本下载失败（HTTP ${response.code}）")
+            return response.body.string()
+        }
     }
 
     private fun reset() {
