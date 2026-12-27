@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.zh.manjiemao
 
+import android.util.Base64
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -19,7 +20,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import org.jsoup.nodes.Document
 import java.util.Locale
-import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
 @Source
@@ -96,11 +96,8 @@ abstract class Manjiemao : KeiSource() {
         val scriptSource = client.get(scriptUrl, Fetch.DOCUMENT).use { it.body.string() }
         FlowRuntime.ensureLoaded(scriptUrl, scriptSource)
 
-        val keyPair = ReaderCrypto.generateKeyPair()
-        val token = UUID.randomUUID().toString().replace("-", "")
-        KeyVault.put(token, ReaderCrypto.readerKey(keyPair.public))
-
-        val configUrl = "$baseUrl/reader/config?mangaId=$mangaId&pagePath=$pagePath&${ConfigHeaderInterceptor.PARAM_TOKEN}=$token"
+        // X-Reader-Key 由 ConfigHeaderInterceptor 用持久化密钥自动注入；RSA 密钥对跨进程复用（ReaderKeys）
+        val configUrl = "$baseUrl/reader/config?mangaId=$mangaId&pagePath=$pagePath"
         val response = client.get(configUrl, Fetch.XHR, ensureSuccess = false)
         val code = response.code
         val bodyText = response.use { it.body.string() }
@@ -113,13 +110,15 @@ abstract class Manjiemao : KeiSource() {
             else -> throw IllegalStateException("漫界猫：阅读配置请求失败（HTTP $code）")
         }
 
-        val config = ReaderCrypto.parseConfig(bodyText, keyPair.private)
+        val config = ReaderCrypto.parseConfig(bodyText, ReaderKeys.privateKey())
         val pages = config.pages.sortedBy { it.index }
-        ImageVault.put(token, ImageSession(keyPair.private, pages))
 
-        return pages.mapIndexed { i, _ ->
+        // 每页把自身的 iv / wrappedKey 放进 URL fragment（不发给服务器）：进程重建后仍可解密
+        return pages.mapIndexed { i, page ->
             val imageUrl = config.imageUrl.replace("{index}", String.format(Locale.US, "%04d", i + 1))
-            Page(i, imageUrl = "$imageUrl#${ImageDecryptInterceptor.FRAGMENT_PREFIX}$token.$i")
+            val iv = ImageDecryptInterceptor.encode(Base64.decode(page.iv, Base64.DEFAULT))
+            val wrappedKey = ImageDecryptInterceptor.encode(Base64.decode(page.wrappedKey, Base64.DEFAULT))
+            Page(i, imageUrl = "$imageUrl#${ImageDecryptInterceptor.FRAGMENT_PREFIX}$iv.$wrappedKey")
         }
     }
 

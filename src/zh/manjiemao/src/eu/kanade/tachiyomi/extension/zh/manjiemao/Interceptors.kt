@@ -1,62 +1,30 @@
 package eu.kanade.tachiyomi.extension.zh.manjiemao
 
+import android.util.Base64
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
-import java.security.PrivateKey
-import java.util.concurrent.ConcurrentHashMap
 
-/** 一次性配置请求头：token -> X-Reader-Key。 */
-internal object KeyVault {
-    private val headers = ConcurrentHashMap<String, String>()
-
-    fun put(token: String, header: String) {
-        if (headers.size > 64) headers.clear()
-        headers[token] = header
-    }
-
-    fun get(token: String): String? = headers[token]
-}
-
-internal class ImageSession(
-    val privateKey: PrivateKey,
-    val pages: List<PageKey>,
-)
-
-/** 章节配置会话：token -> (RSA 私钥, 每页 wrappedKey/iv)。 */
-internal object ImageVault {
-    private val sessions = ConcurrentHashMap<String, ImageSession>()
-
-    fun put(token: String, session: ImageSession) {
-        if (sessions.size > 64) sessions.clear()
-        sessions[token] = session
-    }
-
-    fun get(token: String): ImageSession? = sessions[token]
-}
-
-/** 给 /reader/config 请求补上 X-Reader-Key。 */
+/** 给 /reader/config 请求补上固定的 X-Reader-Key。 */
 internal class ConfigHeaderInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         if (request.url.encodedPath == "/reader/config") {
-            val token = request.url.queryParameter(PARAM_TOKEN)
-            val header = token?.let { KeyVault.get(it) }
-            if (header != null) {
-                return chain.proceed(request.newBuilder().header("X-Reader-Key", header).build())
-            }
+            val header = ReaderKeys.readerKeyHeader()
+            return chain.proceed(request.newBuilder().header("X-Reader-Key", header).build())
         }
         return chain.proceed(request)
     }
-
-    companion object {
-        const val PARAM_TOKEN = "_mjm"
-    }
 }
 
-/** 解密 image.manjiemao.com 返回的正文图片：Wu(3) -> AES-CBC。 */
+/**
+ * 解密 image.manjiemao.com 返回的正文图片：Wu(3) -> RSA-OAEP 解 wrappedKey -> AES-CBC。
+ *
+ * Page 的图片 URL 形如 `...0001.app.webp#mjm=<iv>.<wrappedKey>`（均 URL-safe Base64），
+ * fragment 不会发送到服务器；解密所需材料全在 URL 里 + 持久化的 RSA 私钥，跨进程有效。
+ */
 internal class ImageDecryptInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
@@ -64,13 +32,12 @@ internal class ImageDecryptInterceptor : Interceptor {
         if (!fragment.startsWith(FRAGMENT_PREFIX)) return chain.proceed(request)
 
         val payload = fragment.removePrefix(FRAGMENT_PREFIX)
-        val token = payload.substringBefore('.', "")
-        val index = payload.substringAfter('.', "").toIntOrNull()
-        val session = token.takeIf { it.isNotEmpty() }?.let { ImageVault.get(it) }
-        val page = index?.let { session?.pages?.getOrNull(it) }
-        if (session == null || page == null) {
-            throw IOException("漫界猫：阅读会话已过期，请重新打开章节后再试")
+        val dot = payload.indexOf('.')
+        if (dot <= 0 || dot >= payload.length - 1) {
+            throw IOException("漫界猫：图片链接已过期，请在章节页重新打开该章节")
         }
+        val iv = decode(payload.substring(0, dot))
+        val wrappedKey = decode(payload.substring(dot + 1))
 
         val response = chain.proceed(request)
         if (!response.isSuccessful) return response
@@ -86,7 +53,11 @@ internal class ImageDecryptInterceptor : Interceptor {
         val protocol = response.protocol
         response.close()
 
-        val plain = ReaderCrypto.decryptImage(raw, session.privateKey, page)
+        val plain = try {
+            ReaderCrypto.decryptImage(raw, ReaderKeys.privateKey(), iv, wrappedKey)
+        } catch (e: Exception) {
+            throw IOException("漫界猫：图片解密失败，请在章节页重新打开该章节（${e.message}）", e)
+        }
         return Response.Builder()
             .request(request)
             .protocol(protocol)
@@ -99,5 +70,11 @@ internal class ImageDecryptInterceptor : Interceptor {
 
     companion object {
         const val FRAGMENT_PREFIX = "mjm="
+
+        fun encode(value: ByteArray): String =
+            Base64.encodeToString(value, Base64.URL_SAFE or Base64.NO_WRAP)
+
+        private fun decode(text: String): ByteArray =
+            Base64.decode(text, Base64.URL_SAFE or Base64.NO_WRAP)
     }
 }

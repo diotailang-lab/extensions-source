@@ -61,10 +61,9 @@ internal object ReaderCrypto {
         return config
     }
 
-    fun decryptImage(raw: ByteArray, privateKey: PrivateKey, page: PageKey): ByteArray {
+    fun decryptImage(raw: ByteArray, privateKey: PrivateKey, iv: ByteArray, wrappedKey: ByteArray): ByteArray {
         val cipherBytes = FlowRuntime.wuImage(raw)
-        val key = rsaDecrypt(privateKey, Base64.decode(page.wrappedKey, Base64.DEFAULT))
-        val iv = Base64.decode(page.iv, Base64.DEFAULT)
+        val key = rsaDecrypt(privateKey, wrappedKey)
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
         return cipher.doFinal(cipherBytes)
